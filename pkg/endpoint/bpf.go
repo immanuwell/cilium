@@ -553,7 +553,20 @@ func (e *Endpoint) policyMapSync(policyMapDump policy.MapStateMap, stats *regene
 	// Nothing to do if the desired policy is already fully realized.
 	if e.realizedPolicy != e.desiredPolicy {
 		if len(policyMapDump) > 0 {
-			_, _, err = e.syncPolicyMapWith(policyMapDump, false)
+			// A non-empty dump only happens on the first regeneration after an
+			// agent restart, when the BPF policy map still holds the entries
+			// that were enforced before the restart but no policy has been
+			// realized yet (see the caller in runPreCompilationSteps). Those
+			// entries represent the last known good policy, so preserve them:
+			// add the desired keys but do not delete the restored ones against a
+			// desired policy that may not have finished resolving its selectors
+			// yet. Deleting them here breaks established L3/L4 connections until
+			// the desired policy is complete (a POLICY_DENIED black-hole during
+			// upgrade/downgrade). The stale entries are removed later, once the
+			// desired policy is fully realized, by the next endpoint
+			// regeneration and by the periodic full reconciliation in
+			// syncPolicyMapWithDump.
+			_, _, err = e.syncPolicyMapWith(policyMapDump, false, true)
 		} else {
 			err = e.syncPolicyMap()
 		}
@@ -1382,7 +1395,16 @@ func (e *Endpoint) syncPolicyMap() error {
 // syncPolicyMapWith updates the bpf policy map state based on the
 // difference between a realized MapStateMap from a recent policy map dump
 // and desired policy state.
-func (e *Endpoint) syncPolicyMapWith(realized policy.MapStateMap, withDiffs bool) (diffCount int, diffs []policy.MapChange, err error) {
+//
+// When skipDeletes is true, entries present in the realized map but missing
+// from the desired policy are left in place instead of being deleted. This is
+// used on the first regeneration after an agent restart, where the realized map
+// is the pre-restart map and the desired policy may not have finished resolving
+// its selectors yet: deleting then would tear down entries that still enforce
+// established L3/L4 connections. The stale entries are cleaned up once the
+// desired policy is fully realized, by a subsequent regeneration and by the
+// periodic full reconciliation (syncPolicyMapWithDump).
+func (e *Endpoint) syncPolicyMapWith(realized policy.MapStateMap, withDiffs bool, skipDeletes bool) (diffCount int, diffs []policy.MapChange, err error) {
 	addErrors, deleteErrors := 0, 0
 
 	e.updatePolicyMapPressureMetric(e.desiredPolicy.Len())
@@ -1420,17 +1442,19 @@ func (e *Endpoint) syncPolicyMapWith(realized policy.MapStateMap, withDiffs bool
 	}
 
 	// Delete policy keys present in the realized state, but not present in the desired state
-	for k, v := range e.desiredPolicy.MissingMap(realized) {
-		if !e.deletePolicyKey(k) {
-			deleteErrors++
-			continue
-		}
-		diffCount++
-		if withDiffs {
-			diffs = append(diffs, policy.MapChange{
-				Key:   k,
-				Value: v,
-			})
+	if !skipDeletes {
+		for k, v := range e.desiredPolicy.MissingMap(realized) {
+			if !e.deletePolicyKey(k) {
+				deleteErrors++
+				continue
+			}
+			diffCount++
+			if withDiffs {
+				diffs = append(diffs, policy.MapChange{
+					Key:   k,
+					Value: v,
+				})
+			}
 		}
 	}
 
@@ -1513,7 +1537,7 @@ func (e *Endpoint) syncPolicyMapWithDump() error {
 	e.PolicyDebug("syncPolicyMapWithDump", logfields.DumpedPolicyMap, currentMap)
 	// Diffs between the maps indicate an error in the policy map update logic.
 	// Collect and log diffs if policy logging is enabled.
-	diffCount, diffs, err := e.syncPolicyMapWith(currentMap, e.getLogger() != nil)
+	diffCount, diffs, err := e.syncPolicyMapWith(currentMap, e.getLogger() != nil, false)
 
 	if diffCount > 0 {
 		e.getLogger().Warn("Policy map sync fixed errors, consider running with debug verbose = policy to get detailed dumps", logfields.Count, diffCount)
